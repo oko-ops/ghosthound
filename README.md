@@ -2,7 +2,7 @@
 ![License](https://img.shields.io/badge/license-GPLv3-red)
 ![Status](https://img.shields.io/badge/status-active-green)
 
-# 👻 GhostHound
+# 🐺 GhostHound
 
 > Lightweight Active Directory attack surface analyzer without Neo4j.
 
