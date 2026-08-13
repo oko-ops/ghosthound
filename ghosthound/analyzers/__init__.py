@@ -4,25 +4,15 @@ Analyzer module for GhostHound.
 Provides independent, modular security analyzers that run against normalized AD data.
 """
 
-from .base import Analyzer, AnalysisContext
-from .kerberoastable import KerberoastableAnalyzer
-from .asrep import ASREPAnalyzer
-from .domain_admin import DomainAdminAnalyzer
-from .delegation import UncstrainedDelegationAnalyzer
+from .base import BaseAnalyzer, AnalysisContext, Analyzer
+from .manager import AnalyzerManager, AnalysisReport
+from .registry import DEFAULT_ANALYZERS
 
 __all__ = [
+    "BaseAnalyzer",
     "Analyzer",
     "AnalysisContext",
-    "KerberoastableAnalyzer",
-    "ASREPAnalyzer",
-    "DomainAdminAnalyzer",
-    "UncstrainedDelegationAnalyzer",
-]
-
-# Registry of all available analyzers
-DEFAULT_ANALYZERS = [
-    KerberoastableAnalyzer(),
-    ASREPAnalyzer(),
-    DomainAdminAnalyzer(),
-    UncstrainedDelegationAnalyzer(),
+    "AnalyzerManager",
+    "AnalysisReport",
+    "DEFAULT_ANALYZERS",
 ]

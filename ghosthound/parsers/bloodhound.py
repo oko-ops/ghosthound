@@ -10,7 +10,32 @@ import zipfile
 import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional, Any
-from ..models import User, Computer, Group, Domain
+from ..models import User, Computer, Group, Domain, Relationship, RelationshipType
+
+
+# BloodHound ACE RightName → internal relationship type
+ACE_RIGHT_MAP = {
+    "GenericAll": RelationshipType.GENERIC_ALL,
+    "GenericWrite": RelationshipType.GENERIC_WRITE,
+    "ForceChangePassword": RelationshipType.FORCE_CHANGE_PASSWORD,
+    "AddMember": RelationshipType.ADD_MEMBER,
+    "AllExtendedRights": RelationshipType.ALL_EXTENDED_RIGHTS,
+}
+
+# Well-known SIDs (suffix) → display label when not in object maps
+WELL_KNOWN_SID_LABELS = {
+    "S-1-5-32-544": "BUILTIN\\Administrators",
+    "S-1-5-32-545": "BUILTIN\\Users",
+    "S-1-5-32-546": "BUILTIN\\Guests",
+    "S-1-5-32-548": "BUILTIN\\Account Operators",
+    "S-1-5-32-549": "BUILTIN\\Server Operators",
+    "S-1-5-32-550": "BUILTIN\\Print Operators",
+    "S-1-5-32-551": "BUILTIN\\Backup Operators",
+    "S-1-5-32-552": "BUILTIN\\Replicators",
+    "S-1-5-11": "Authenticated Users",
+    "S-1-5-18": "SYSTEM",
+    "S-1-1-0": "Everyone",
+}
 
 
 class BloodHoundParser:
@@ -28,6 +53,8 @@ class BloodHoundParser:
         self.user_id_map: Dict[str, User] = {}
         self.computer_id_map: Dict[str, Computer] = {}
         self.group_id_map: Dict[str, Group] = {}
+        self.relationships: List[Relationship] = []
+        self._object_name_map: Dict[str, str] = {}
     
     def load(self, path: str) -> Dict[str, Domain]:
         """
@@ -49,6 +76,7 @@ class BloodHoundParser:
             raise ValueError(f"Invalid path: {path}. Must be a ZIP file or directory.")
         
         self._parse_data()
+        self._build_relationships()
         return self.domains
     
     def _load_from_zip(self, zip_path: str) -> None:
@@ -62,29 +90,42 @@ class BloodHoundParser:
     
     def _load_from_directory(self, directory: Path) -> None:
         """Load JSON files from directory."""
-        # Look for JSON files in the directory, including nested ones
-        for json_type in [self.USERS_FILE, self.COMPUTERS_FILE, 
+        for json_type in [self.USERS_FILE, self.COMPUTERS_FILE,
                           self.GROUPS_FILE, self.DOMAINS_FILE]:
-            # Try direct path first
-            json_path = directory / json_type
-            if json_path.exists():
+            json_path = self._resolve_json_file(directory, json_type)
+            if json_path:
                 self._load_json_file(json_path, json_type)
-                continue
-            
-            # Search recursively for files matching the type
-            # This handles files with timestamp prefixes like 20220210132706_users.json
-            found = False
-            pattern = f"*{json_type}"
-            for potential_file in directory.rglob(pattern):
-                self._load_json_file(potential_file, json_type)
-                found = True
-                break
-            
-            if not found and json_type != self.DOMAINS_FILE:
-                # Domains file is optional
+            elif json_type != self.DOMAINS_FILE:
                 raise FileNotFoundError(
                     f"Required file not found: {json_type} in {directory}"
                 )
+
+    def _resolve_json_file(self, directory: Path, json_type: str) -> Optional[Path]:
+        """
+        Pick the best BloodHound JSON export for a given type.
+
+        Prefers timestamp-prefixed collector exports (e.g. 20220210132706_users.json)
+        over generic stub files (users.json) so small test fixtures do not shadow
+        real BloodHound data.
+        """
+        pattern = f"*{json_type}"
+        candidates = list(directory.rglob(pattern))
+        if not candidates:
+            return None
+
+        def rank(path: Path) -> tuple:
+            name = path.name.lower()
+            suffix = json_type.lower()
+            has_timestamp = (
+                name.endswith(suffix)
+                and len(name) > len(suffix) + 1
+                and name[:14].isdigit()
+                and name[14] == "_"
+            )
+            stat = path.stat()
+            return (has_timestamp, stat.st_size, stat.st_mtime)
+
+        return max(candidates, key=rank)
     
     def _load_json_file(self, file_path: Path, file_type: str) -> None:
         """Load a single JSON file."""
@@ -106,15 +147,12 @@ class BloodHoundParser:
     
     def _parse_data(self) -> None:
         """Parse loaded JSON data into normalized models."""
-        # Parse domains first
         self._parse_domains()
-        
-        # Parse objects
         self._parse_users()
         self._parse_computers()
         self._parse_groups()
-        
-        # Link objects to domains
+        self._build_object_name_map()
+        self._resolve_memberships()
         self._link_objects_to_domains()
     
     def _parse_domains(self) -> None:
@@ -173,24 +211,18 @@ class BloodHoundParser:
             props, "passwordnotreqd", False
         )
         spns = self._get_property(props, "serviceprincipalnames", [])
-        dontreqpreauth = self._get_property(props, "dontreqpreauth", False)
-        
-        # Check for kerberoastable
-        kerberoastable = (
-            len(spns) > 0 
-            and enabled
-            and not admin_count
-        )
-        
-        # Check for AS-REP roastable
-        asrep_roastable = (
-            password_not_required
-            and enabled
-        ) or dontreqpreauth
-        
-        # Get group memberships (stored as GroupMembership in BloodHound)
-        groups = self._get_property(data, "GroupMembership", [])
-        
+        dont_require_preauth = self._get_property(props, "dontreqpreauth", False)
+        password_never_expires = self._get_property(props, "pwdneverexpires", False)
+        user_account_control = self._get_property(props, "useraccountcontrol", 0)
+        has_unconstrained = self._has_unconstrained_delegation(user_account_control)
+        if self._get_property(props, "unconstraineddelegation", False):
+            has_unconstrained = True
+
+        kerberoastable = len(spns) > 0 and enabled
+        asrep_roastable = dont_require_preauth and enabled
+
+        raw_groups = self._get_property(data, "GroupMembership", [])
+
         return User(
             name=name,
             domain=domain,
@@ -198,12 +230,15 @@ class BloodHoundParser:
             enabled=enabled,
             kerberoastable=kerberoastable,
             asrep_roastable=asrep_roastable,
+            dont_require_preauth=dont_require_preauth,
             admin_count=admin_count,
             sensitive_to_delegation=sensitive_to_delegation,
             password_not_required=password_not_required,
+            password_never_expires=password_never_expires,
             has_spn=len(spns) > 0,
+            has_unconstrained_delegation=has_unconstrained,
             service_principal_names=spns,
-            member_of_groups=groups,
+            member_of_groups=raw_groups,
             properties=self._extract_properties(data)
         )
     
@@ -246,16 +281,21 @@ class BloodHoundParser:
         has_unconstrained = self._has_unconstrained_delegation(
             user_account_control
         )
+        if self._get_property(props, "unconstraineddelegation", False):
+            has_unconstrained = True
         has_constrained = self._has_constrained_delegation(props)
         
         constrained_targets = self._get_property(
             props, "allowedtodelegate", []
         )
         
-        # Get local admin information (stored as AdminRights in BloodHound)
-        local_admins = self._get_property(data, "AdminRights", [])
-        groups = self._get_property(data, "GroupMembership", [])
-        
+        is_dc = self._get_property(props, "isdc", False)
+        if not is_dc and "domain controller" in os.lower():
+            is_dc = True
+
+        local_admins_raw = self._collect_admin_principals(data)
+        groups_raw = self._get_property(data, "GroupMembership", [])
+
         return Computer(
             name=name,
             domain=domain,
@@ -263,11 +303,12 @@ class BloodHoundParser:
             enabled=enabled,
             operating_system=os,
             dns_hostname=dns_hostname,
+            is_domain_controller=is_dc,
             has_unconstrained_delegation=has_unconstrained,
             has_constrained_delegation=has_constrained,
             constrained_delegation_targets=constrained_targets,
-            local_admins=local_admins,
-            member_of_groups=groups,
+            local_admins=local_admins_raw,
+            member_of_groups=groups_raw,
             properties=self._extract_properties(data)
         )
     
@@ -309,6 +350,331 @@ class BloodHoundParser:
             properties=self._extract_properties(data)
         )
     
+    def _resolve_memberships(self) -> None:
+        """Resolve object ID references to display names after all objects are loaded."""
+        for user in self.user_id_map.values():
+            user.member_of_groups = [
+                self._resolve_ref(g) for g in user.member_of_groups
+            ]
+
+        for computer in self.computer_id_map.values():
+            computer.local_admins = [
+                self._resolve_ref(a) for a in computer.local_admins
+            ]
+            computer.member_of_groups = [
+                self._resolve_ref(g) for g in computer.member_of_groups
+            ]
+
+    def _build_object_name_map(self) -> None:
+        """Build object ID to display name lookup."""
+        self._object_name_map = {}
+        for user in self.user_id_map.values():
+            self._object_name_map[user.object_id] = user.name
+        for computer in self.computer_id_map.values():
+            self._object_name_map[computer.object_id] = computer.name
+        for group in self.group_id_map.values():
+            self._object_name_map[group.object_id] = group.name
+
+    def _resolve_ref(self, ref) -> str:
+        """Resolve a BloodHound object reference to a display name."""
+        if isinstance(ref, dict):
+            obj_id = ref.get("ObjectIdentifier", "")
+            name = ref.get("Properties", {}).get("name", "")
+            if name:
+                return name
+            return self._object_name_map.get(obj_id, obj_id)
+        return self._object_name_map.get(ref, ref)
+
+    def _resolve_id(self, ref) -> str:
+        if isinstance(ref, dict):
+            return ref.get("ObjectIdentifier", "")
+        return ref
+
+    @staticmethod
+    def _collect_admin_principals(data: Dict[str, Any]) -> List:
+        """Collect local admin principals from multiple BloodHound field formats."""
+        principals = []
+        for key in ("AdminRights", "LocalAdmins", "LocalAdminRights"):
+            value = data.get(key)
+            if not value:
+                continue
+            if isinstance(value, list):
+                principals.extend(value)
+            elif isinstance(value, dict):
+                results = value.get("Results", value.get("results", []))
+                if isinstance(results, list):
+                    principals.extend(results)
+        return principals
+
+    def _append_relationship(
+        self,
+        seen: set,
+        relationships: List[Relationship],
+        source_id: str,
+        source_name: str,
+        source_type: str,
+        target_id: str,
+        target_name: str,
+        target_type: str,
+        rel_type: RelationshipType,
+    ) -> None:
+        if not source_name or not target_name:
+            return
+        key = (source_id or source_name, target_id or target_name, rel_type)
+        if key in seen:
+            return
+        seen.add(key)
+        relationships.append(
+            Relationship(
+                source_name=source_name,
+                source_id=source_id,
+                target_name=target_name,
+                target_id=target_id,
+                relationship_type=rel_type,
+                source_type=source_type,
+                target_type=target_type,
+            )
+        )
+
+    @staticmethod
+    def _extract_results_list(value) -> List:
+        if isinstance(value, list):
+            return value
+        if isinstance(value, dict):
+            if value.get("Collected") is False:
+                return []
+            results = value.get("Results", value.get("results", []))
+            return results if isinstance(results, list) else []
+        return []
+
+    @staticmethod
+    def _member_object_type(member_ref) -> str:
+        if isinstance(member_ref, dict):
+            obj_type = member_ref.get("ObjectType", "User")
+            return obj_type.lower() if obj_type else "user"
+        return "user"
+
+    def _build_relationships(self) -> None:
+        """Normalize BloodHound graph edges into Relationship objects."""
+        self._build_object_name_map()
+        self.relationships = []
+        seen: set = set()
+
+        for computer in self.computer_id_map.values():
+            raw = self._find_raw_object(computer.object_id, self.COMPUTERS_FILE)
+            for admin_ref in self._collect_admin_principals(raw):
+                self._append_relationship(
+                    seen,
+                    self.relationships,
+                    self._resolve_id(admin_ref),
+                    self._resolve_ref(admin_ref),
+                    self._member_object_type(admin_ref),
+                    computer.object_id,
+                    computer.name,
+                    "computer",
+                    RelationshipType.ADMIN_TO,
+                )
+
+            for user_ref in self._extract_results_list(raw.get("PSRemoteUsers")):
+                self._append_relationship(
+                    seen,
+                    self.relationships,
+                    self._resolve_id(user_ref),
+                    self._resolve_ref(user_ref),
+                    self._member_object_type(user_ref),
+                    computer.object_id,
+                    computer.name,
+                    "computer",
+                    RelationshipType.CAN_PSREMOTE,
+                )
+
+            for user_ref in self._extract_results_list(raw.get("RemoteDesktopUsers")):
+                self._append_relationship(
+                    seen,
+                    self.relationships,
+                    self._resolve_id(user_ref),
+                    self._resolve_ref(user_ref),
+                    self._member_object_type(user_ref),
+                    computer.object_id,
+                    computer.name,
+                    "computer",
+                    RelationshipType.CAN_RDP,
+                )
+
+            for session_ref in self._extract_results_list(raw.get("Sessions")):
+                self._append_relationship(
+                    seen,
+                    self.relationships,
+                    self._resolve_id(session_ref),
+                    self._resolve_ref(session_ref),
+                    self._member_object_type(session_ref),
+                    computer.object_id,
+                    computer.name,
+                    "computer",
+                    RelationshipType.HAS_SESSION,
+                )
+
+        for group in self.group_id_map.values():
+            raw = self._find_raw_object(group.object_id, self.GROUPS_FILE)
+            for member_ref in self._get_property(raw, "Members", []):
+                self._append_relationship(
+                    seen,
+                    self.relationships,
+                    self._resolve_id(member_ref),
+                    self._resolve_ref(member_ref),
+                    self._member_object_type(member_ref),
+                    group.object_id,
+                    group.name,
+                    "group",
+                    RelationshipType.MEMBER_OF,
+                )
+
+        for user in self.user_id_map.values():
+            for group_name in user.member_of_groups:
+                self._append_relationship(
+                    seen,
+                    self.relationships,
+                    user.object_id,
+                    user.name,
+                    "user",
+                    group_name,
+                    group_name,
+                    "group",
+                    RelationshipType.MEMBER_OF,
+                )
+
+            admin_to = self._get_property(
+                self._find_raw_object(user.object_id, self.USERS_FILE),
+                "AdminTo",
+                [],
+            )
+            for target_ref in self._extract_results_list(admin_to):
+                self._append_relationship(
+                    seen,
+                    self.relationships,
+                    user.object_id,
+                    user.name,
+                    "user",
+                    self._resolve_id(target_ref),
+                    self._resolve_ref(target_ref),
+                    "computer",
+                    RelationshipType.ADMIN_TO,
+                )
+
+        self._parse_acl_relationships(seen)
+        self._sync_memberships_from_relationships()
+
+    def _normalize_sid(self, sid: str) -> str:
+        """Strip domain prefix from BloodHound PrincipalSID values."""
+        if not sid:
+            return ""
+        if "S-1-" in sid and not sid.startswith("S-1-"):
+            return sid[sid.index("S-1-"):]
+        return sid
+
+    def _resolve_principal(self, sid: str, principal_type: str) -> tuple:
+        """Resolve ACE principal SID to (id, name, type)."""
+        normalized = self._normalize_sid(sid)
+        if normalized in self.user_id_map:
+            user = self.user_id_map[normalized]
+            return user.object_id, user.name, "user"
+        if normalized in self.computer_id_map:
+            computer = self.computer_id_map[normalized]
+            return computer.object_id, computer.name, "computer"
+        if normalized in self.group_id_map:
+            group = self.group_id_map[normalized]
+            return group.object_id, group.name, "group"
+        if sid in self.user_id_map:
+            user = self.user_id_map[sid]
+            return user.object_id, user.name, "user"
+        if sid in self.group_id_map:
+            group = self.group_id_map[sid]
+            return group.object_id, group.name, "group"
+
+        label = WELL_KNOWN_SID_LABELS.get(normalized, normalized or sid)
+        ptype = (principal_type or "unknown").lower()
+        return normalized or sid, label, ptype
+
+    def _parse_acl_relationships(self, seen: set) -> None:
+        """Parse BloodHound Aces arrays into ACL relationship edges."""
+        ace_sources = [
+            (self.USERS_FILE, self.user_id_map, "user"),
+            (self.GROUPS_FILE, self.group_id_map, "group"),
+            (self.COMPUTERS_FILE, self.computer_id_map, "computer"),
+        ]
+
+        for file_type, id_map, target_type in ace_sources:
+            for obj_id, obj in id_map.items():
+                raw = self._find_raw_object(obj_id, file_type)
+                for ace in raw.get("Aces", []):
+                    right_name = ace.get("RightName", "")
+                    rel_type = ACE_RIGHT_MAP.get(right_name)
+                    if not rel_type:
+                        continue
+                    # Inherited ACEs are default admin rights — skip for performance.
+                    if ace.get("IsInherited"):
+                        continue
+
+                    source_id, source_name, source_type = self._resolve_principal(
+                        ace.get("PrincipalSID", ""),
+                        ace.get("PrincipalType", ""),
+                    )
+                    self._append_relationship(
+                        seen,
+                        self.relationships,
+                        source_id,
+                        source_name,
+                        source_type,
+                        obj.object_id,
+                        obj.name,
+                        target_type,
+                        rel_type,
+                    )
+
+        for domain in self.domains.values():
+            raw = self._find_raw_object(domain.object_id, self.DOMAINS_FILE)
+            for ace in raw.get("Aces", []):
+                right_name = ace.get("RightName", "")
+                rel_type = ACE_RIGHT_MAP.get(right_name)
+                if not rel_type:
+                    continue
+                if ace.get("IsInherited"):
+                    continue
+                source_id, source_name, source_type = self._resolve_principal(
+                    ace.get("PrincipalSID", ""),
+                    ace.get("PrincipalType", ""),
+                )
+                self._append_relationship(
+                    seen,
+                    self.relationships,
+                    source_id,
+                    source_name,
+                    source_type,
+                    domain.object_id,
+                    domain.name,
+                    "domain",
+                    rel_type,
+                )
+
+    def _sync_memberships_from_relationships(self) -> None:
+        """Backfill user group membership from parsed MemberOf edges."""
+        for rel in self.relationships:
+            if rel.relationship_type != RelationshipType.MEMBER_OF:
+                continue
+            if rel.source_type != "user":
+                continue
+            user = self.user_id_map.get(rel.source_id)
+            if not user:
+                continue
+            if rel.target_name not in user.member_of_groups:
+                user.member_of_groups.append(rel.target_name)
+
+    def _find_raw_object(self, object_id: str, file_type: str) -> Dict[str, Any]:
+        for item in self.raw_data.get(file_type, []):
+            if item.get("ObjectIdentifier") == object_id:
+                return item
+        return {}
+
     def _link_objects_to_domains(self) -> None:
         """Link parsed objects to their respective domains."""
         for user in self.user_id_map.values():

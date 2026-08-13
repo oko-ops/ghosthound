@@ -6,3 +6,7 @@ input/
 .env
 .vscode/
 .idea/
+*.egg-info/
+ghosthound_report.html
+ghosthound_summary.pdf
+*.pdf

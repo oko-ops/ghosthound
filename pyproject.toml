@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ghosthound"
-version = "0.1.0"
+version = "0.2.0"
 description = "Lightweight Active Directory Attack Surface Analyzer"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -16,7 +16,26 @@ authors = [
 [project.scripts]
 ghosthound = "main:main"
 
+[project.optional-dependencies]
+pdf = ["playwright>=1.40.0"]
+pdf-text = ["fpdf2>=2.7.0"]
+pdf-all = ["playwright>=1.40.0", "fpdf2>=2.7.0"]
+
 [tool.setuptools]
-packages = ["ghosthound", "ghosthound.models", "ghosthound.parsers"]
+packages = [
+    "ghosthound",
+    "ghosthound.models",
+    "ghosthound.parsers",
+    "ghosthound.analyzers",
+    "ghosthound.analyzers.users",
+    "ghosthound.analyzers.computers",
+    "ghosthound.analyzers.groups",
+    "ghosthound.analyzers.relationships",
+    "ghosthound.aggregation",
+    "ghosthound.scoring",
+    "ghosthound.mitre",
+    "ghosthound.reports",
+    "ghosthound.cli",
+]
 
 [tool.setuptools.package-data]

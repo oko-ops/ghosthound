@@ -8,123 +8,69 @@ Main entry point for the CLI.
 import argparse
 import sys
 from pathlib import Path
-from ghosthound.parsers import BloodHoundParser
-from ghosthound.analyzers import AnalysisContext, DEFAULT_ANALYZERS
-from ghosthound.models import Finding
 
-
-def print_summary(domains: dict) -> None:
-    """Print a summary of loaded data."""
-    total_users = 0
-    total_computers = 0
-    total_groups = 0
-    
-    for domain_name, domain in domains.items():
-        total_users += len(domain.users)
-        total_computers += len(domain.computers)
-        total_groups += len(domain.groups)
-    
-    print("\n" + "=" * 60)
-    print("BloodHound Data Loaded Successfully")
-    print("=" * 60)
-    print(f"Domains:  {len(domains)}")
-    for domain_name in sorted(domains.keys()):
-        print(f"  - {domain_name}")
-    print()
-    print(f"Total Users:     {total_users}")
-    print(f"Total Computers: {total_computers}")
-    print(f"Total Groups:    {total_groups}")
-    print("=" * 60 + "\n")
-
-
-def run_analysis(domains: dict) -> list:
-    """
-    Run all analyzers against parsed data.
-    
-    Returns:
-        List of Finding objects
-    """
-    # Collect all objects for context
-    all_users = []
-    all_computers = []
-    all_groups = []
-    
-    for domain in domains.values():
-        all_users.extend(domain.users)
-        all_computers.extend(domain.computers)
-        all_groups.extend(domain.groups)
-    
-    # Create analysis context
-    context = AnalysisContext(
-        domains=domains,
-        users=all_users,
-        computers=all_computers,
-        groups=all_groups
-    )
-    
-    # Run all analyzers
-    all_findings = []
-    for analyzer in DEFAULT_ANALYZERS:
-        findings = analyzer.run(context)
-        all_findings.extend(findings)
-    
-    return all_findings
-
-
-def print_findings(findings: list) -> None:
-    """Print security findings in a human-readable format."""
-    if not findings:
-        print("\n" + "=" * 60)
-        print("Analysis Complete - No Findings")
-        print("=" * 60 + "\n")
-        return
-    
-    # Sort findings by severity
-    severity_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
-    findings.sort(key=lambda f: (severity_order.get(f.severity, 4), f.title))
-    
-    print("\n" + "=" * 60)
-    print("Security Findings")
-    print("=" * 60 + "\n")
-    
-    for finding in findings:
-        # Print finding header
-        print(f"[{finding.severity}] {finding.title}")
-        print(f"  Description: {finding.description}")
-        
-        if finding.affected_objects:
-            print(f"  Affected ({len(finding.affected_objects)}):")
-            # Show first 10, then count remaining
-            affected_list = finding.affected_objects[:10]
-            for obj in affected_list:
-                print(f"    - {obj}")
-            
-            if len(finding.affected_objects) > 10:
-                remaining = len(finding.affected_objects) - 10
-                print(f"    ... and {remaining} more")
-        
-        print()
-    
-    print("=" * 60 + "\n")
+from ghosthound.pipeline import run_pipeline
+from ghosthound.reports import console, json_report, html_report, pdf_report, pdf_text_report
+from ghosthound.cli.progress import ProgressReporter
 
 
 def command_analyze(args) -> int:
     """Execute the analyze command."""
     try:
-        parser = BloodHoundParser()
-        domains = parser.load(args.input)
-        print_summary(domains)
-        
-        # Run analysis
-        findings = run_analysis(domains)
-        print_findings(findings)
-        
+        progress = ProgressReporter(enabled=not getattr(args, "quiet", False))
+        progress.banner()
+
+        report = run_pipeline(args.input, progress=progress)
+        fmt = getattr(args, "format", "console") or "console"
+
+        if fmt == "json":
+            if not args.quiet:
+                progress.phase("Writing JSON report")
+            output = json_report.render(report)
+            out_path = args.output
+            if out_path:
+                with open(out_path, "w", encoding="utf-8") as f:
+                    f.write(output)
+                print(f"JSON report written to {out_path}")
+            else:
+                print(output)
+        elif fmt == "html":
+            if not args.quiet:
+                progress.phase("Generating HTML dashboard")
+            out_path = args.output or "ghosthound_report.html"
+            html_report.write(report, out_path)
+            print(f"HTML report written to {out_path}")
+            if args.summary:
+                console.render(report, summary_only=True)
+        elif fmt == "pdf":
+            out_path = args.output or "ghosthound_report.pdf"
+            pdf_style = getattr(args, "pdf_style", "full") or "full"
+            if not args.quiet:
+                if pdf_style == "text":
+                    progress.phase("Generating text PDF summary")
+                else:
+                    progress.phase("Generating full PDF (HTML print via Chromium)")
+            if pdf_style == "text":
+                pdf_text_report.write(report, out_path)
+            else:
+                pdf_report.write(report, out_path)
+            print(f"PDF report written to {out_path}")
+            if args.summary:
+                console.render(report, summary_only=True)
+        else:
+            if not args.quiet:
+                progress.phase("Rendering console report")
+            console.render(report, summary_only=args.summary)
+
         return 0
+    except ImportError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
     except FileNotFoundError as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
     except Exception as e:
-        print(f"Error: Failed to parse BloodHound data: {e}", file=sys.stderr)
+        print(f"Error: Failed to analyze BloodHound data: {e}", file=sys.stderr)
         return 1
 
 
@@ -135,30 +81,63 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  ghosthound analyze input/bloodhound.zip
   ghosthound analyze input/
-        """
+  ghosthound analyze input/ --summary
+  ghosthound analyze input/ --format json
+  ghosthound analyze input/ --format html
+  ghosthound analyze input/ --format html --output report.html
+  ghosthound analyze input/ --format pdf
+  ghosthound analyze input/ --format pdf --pdf-style text -o summary.pdf
+  ghosthound analyze input/ --format pdf -o report.pdf
+        """,
     )
-    
+
     subparsers = parser.add_subparsers(dest="command", help="Command to execute")
-    
-    # Analyze command
+
     analyze_parser = subparsers.add_parser(
         "analyze",
-        help="Analyze BloodHound data"
+        help="Analyze BloodHound data",
     )
     analyze_parser.add_argument(
         "input",
-        help="Path to BloodHound ZIP file or directory containing JSON files"
+        help="Path to BloodHound ZIP file or directory containing JSON files",
+    )
+    analyze_parser.add_argument(
+        "--format",
+        choices=["console", "json", "html", "pdf"],
+        default="console",
+        help="Output format (default: console)",
+    )
+    analyze_parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Show summary and risk score only (no detailed findings)",
+    )
+    analyze_parser.add_argument(
+        "--output",
+        "-o",
+        help="Output file path (for json/html/pdf formats)",
+    )
+    analyze_parser.add_argument(
+        "--pdf-style",
+        choices=["full", "text"],
+        default="full",
+        help="PDF style: full HTML print via Chromium (default) or text summary",
+    )
+    analyze_parser.add_argument(
+        "--quiet",
+        "-q",
+        action="store_true",
+        help="Suppress progress messages during analysis",
     )
     analyze_parser.set_defaults(func=command_analyze)
-    
+
     args = parser.parse_args()
-    
+
     if not args.command:
         parser.print_help()
         return 1
-    
+
     return args.func(args)
 
 
